@@ -56,6 +56,11 @@ pub enum GitError {
     SshKeyMissing,
     #[error("the SSH host didn't accept this app's key")]
     SshAuthFailed,
+    /// The remote's tree holds a symbolic link. Entry listing skips them,
+    /// but reads, writes and recipients lookups follow them, possibly out
+    /// of the store; nothing is integrated.
+    #[error("the remote has a symbolic link at {0}; refusing to sync")]
+    SymlinkRefused(String),
 }
 
 /// What SSH remotes need from the app: its private key (unencrypted
@@ -286,6 +291,12 @@ impl GitStore {
         if repo.head().is_err() && !adopt_remote_branch(&repo)? {
             repo.set_head("refs/heads/main")?;
         }
+        // After adopt_remote_branch, which may have checked out a branch.
+        if let Some(path) = head_symlink(&repo)? {
+            drop(repo);
+            let _ = fs::remove_dir_all(&dest);
+            return Err(GitError::SymlinkRefused(path));
+        }
         // A cloned repo has no local identity until something sets one --
         // a fresh device's very first commit (the first edit made after
         // setting up from an existing remote) would otherwise fail with
@@ -449,6 +460,9 @@ impl GitStore {
         let (ahead, behind) = self.repo.graph_ahead_behind(local_oid, remote_oid)?;
         if behind == 0 {
             return Ok(SyncOutcome::UpToDate); // ahead only; push pending
+        }
+        if let Some(path) = tree_symlink(&self.repo.find_commit(remote_oid)?.tree()?)? {
+            return Err(GitError::SymlinkRefused(path));
         }
         if ahead == 0 {
             // Fast-forward.
@@ -755,6 +769,28 @@ fn transport_result<T>(
         Ok(v) => Ok(v),
         Err(e) => Err(problem.borrow_mut().take().unwrap_or(GitError::Git(e))),
     }
+}
+
+/// The first symbolic link in the checked-out HEAD tree, if any.
+fn head_symlink(repo: &Repository) -> Result<Option<String>, GitError> {
+    match repo.head() {
+        Ok(head) => tree_symlink(&head.peel_to_tree()?),
+        Err(_) => Ok(None), // empty repository
+    }
+}
+
+/// The first symbolic link (mode 120000) anywhere in `tree`.
+fn tree_symlink(tree: &git2::Tree<'_>) -> Result<Option<String>, GitError> {
+    let mut found = None;
+    tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
+        if entry.filemode() == 0o120000 {
+            found = Some(format!("{dir}{}", entry.name().unwrap_or("?")));
+            return git2::TreeWalkResult::Abort;
+        }
+        git2::TreeWalkResult::Ok
+    })
+    .or_else(|e| if found.is_some() { Ok(()) } else { Err(e) })?;
+    Ok(found)
 }
 
 /// Which transport a remote URL uses; for Diagnostics and the URL fields.
