@@ -383,3 +383,98 @@ fn history_reads_like_the_clis() {
     assert!(lines.contains(&"Add current contents of password store."));
     assert!(lines.contains(&"Configure git repository for age file diff."));
 }
+
+// --- passagui additions: symlink refusal and the incoming-commit check.
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+/// A bare remote with one commit, plus a plain git working clone of it
+/// ("attacker") and a GitStore clone ("victim").
+fn plain_pair(name: &str) -> (PathBuf, PathBuf, GitStore) {
+    let dir = scratch(name);
+    let remote = dir.join("remote.git");
+    Repositoryish::init_bare(&remote);
+    let attacker = dir.join("attacker");
+    git(&dir, &["clone", "-q", remote.to_str().unwrap(), "attacker"]);
+    git_config_identity(&attacker);
+    git(&attacker, &["checkout", "-q", "-b", "main"]);
+    fs::write(attacker.join("a.age"), b"x").unwrap();
+    git(&attacker, &["add", "."]);
+    git(&attacker, &["commit", "-q", "-m", "seed"]);
+    git(&attacker, &["push", "-q", "origin", "main"]);
+    let victim = GitStore::clone_from(remote.to_str().unwrap(), dir.join("victim"), None).unwrap();
+    git_config_identity(&dir.join("victim"));
+    (dir, attacker, victim)
+}
+
+#[test]
+fn sync_refuses_an_incoming_symlink() {
+    let (dir, attacker, victim) = plain_pair("symlink-sync");
+    std::os::unix::fs::symlink("/etc/passwd", attacker.join("web.age")).unwrap();
+    git(&attacker, &["add", "."]);
+    git(&attacker, &["commit", "-q", "-m", "link"]);
+    git(&attacker, &["push", "-q", "origin", "main"]);
+    let err = victim.sync(&mut no_conflict_expected).unwrap_err();
+    assert!(
+        matches!(&err, pass_core::git::GitError::SymlinkRefused(p) if p == "web.age"),
+        "{err}"
+    );
+    assert!(!dir.join("victim/web.age").exists());
+    assert!(fs::symlink_metadata(dir.join("victim/web.age")).is_err());
+}
+
+#[test]
+fn clone_refuses_a_symlink_and_leaves_nothing() {
+    let (dir, attacker, _victim) = plain_pair("symlink-clone");
+    fs::create_dir_all(attacker.join("sub")).unwrap();
+    std::os::unix::fs::symlink("../a.age", attacker.join("sub/b.age")).unwrap();
+    git(&attacker, &["add", "."]);
+    git(&attacker, &["commit", "-q", "-m", "link"]);
+    git(&attacker, &["push", "-q", "origin", "main"]);
+    let dest = dir.join("second");
+    let err = GitStore::clone_from(dir.join("remote.git").to_str().unwrap(), &dest, None)
+        .err()
+        .expect("clone must fail");
+    assert!(
+        matches!(&err, pass_core::git::GitError::SymlinkRefused(p) if p == "sub/b.age"),
+        "{err}"
+    );
+    assert!(!dest.exists());
+}
+
+#[test]
+fn sync_with_check_sees_incoming_commits_and_can_refuse() {
+    let (_dir, attacker, victim) = plain_pair("check");
+    for i in 0..2 {
+        fs::write(attacker.join(format!("n{i}.age")), b"y").unwrap();
+        git(&attacker, &["add", "."]);
+        git(&attacker, &["commit", "-q", "-m", &format!("c{i}")]);
+    }
+    git(&attacker, &["push", "-q", "origin", "main"]);
+    let mut seen = Vec::new();
+    let err = victim
+        .sync_with(&mut no_conflict_expected, &mut |repo, oids| {
+            seen = oids
+                .iter()
+                .map(|o| repo.find_commit(*o).unwrap().summary().unwrap().to_owned())
+                .collect();
+            Err("unsigned commit".into())
+        })
+        .unwrap_err();
+    assert_eq!(seen, ["c1", "c0"]);
+    assert_eq!(err.to_string(), "unsigned commit");
+    assert!(!victim.root().join("n0.age").exists());
+    let ok = victim
+        .sync_with(&mut no_conflict_expected, &mut |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(ok, SyncOutcome::FastForwarded);
+    assert!(victim.root().join("n1.age").exists());
+}

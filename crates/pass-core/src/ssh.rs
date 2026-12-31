@@ -334,10 +334,19 @@ pub fn known_hosts_list(text: &str) -> Vec<KnownHost> {
 
 pub fn known_hosts_check(text: &str, host_name: &str, presented: &HostKey) -> HostCheck {
     let host_name = host_name.to_ascii_lowercase();
-    let pinned: Vec<KnownHost> = known_hosts_list(text)
+    let mut pinned: Vec<KnownHost> = known_hosts_list(text)
         .into_iter()
         .filter(|k| k.host == host_name && k.key.key_type == presented.key_type)
         .collect();
+    pinned.extend(
+        hashed_keys_for(text, &host_name)
+            .into_iter()
+            .filter(|k| k.key_type == presented.key_type)
+            .map(|key| KnownHost {
+                host: host_name.clone(),
+                key,
+            }),
+    );
     if pinned.is_empty() {
         HostCheck::Unknown
     } else if pinned
@@ -350,6 +359,42 @@ pub fn known_hosts_check(text: &str, host_name: &str, presented: &HostKey) -> Ho
             pinned_fingerprint: pinned[0].key.fingerprint.clone(),
         }
     }
+}
+
+/// Keys on hashed lines (`|1|salt|hash`, OpenSSH's `HashKnownHosts`)
+/// whose hash matches `host_name`: HMAC-SHA1 of the name keyed by the salt.
+fn hashed_keys_for(text: &str, host_name: &str) -> Vec<HostKey> {
+    use hmac::{Hmac, Mac};
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(hosts), Some(key_type), Some(b64)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        for host in hosts.split(',') {
+            let Some(rest) = host.strip_prefix("|1|") else {
+                continue;
+            };
+            let Some((salt, hash)) = rest.split_once('|') else {
+                continue;
+            };
+            let (Some(salt), Some(hash)) = (base64_decode(salt), base64_decode(hash)) else {
+                continue;
+            };
+            let Ok(mut mac) = Hmac::<sha1::Sha1>::new_from_slice(&salt) else {
+                continue;
+            };
+            mac.update(host_name.as_bytes());
+            if mac.verify_slice(&hash).is_ok() {
+                if let Some(key) = HostKey::from_line_fields(key_type, b64) {
+                    out.push(key);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Pin `key` for `host_name`, replacing any key of the same type already
@@ -623,6 +668,42 @@ mod tests {
         );
         assert!(forgotten.contains("# my hosts"));
         assert!(forgotten.contains("other ssh-rsa"));
+    }
+
+    #[test]
+    fn hashed_lines_match_their_host() {
+        use hmac::{Hmac, Mac};
+        let a = host_key();
+        let b = host_key();
+        let salt = [7u8; 20];
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&salt).unwrap();
+        mac.update(b"[git.example]:2222");
+        let hash = mac.finalize().into_bytes();
+        let text = format!(
+            "|1|{}|{} {} {}\n",
+            base64_encode(&salt, true),
+            base64_encode(&hash, true),
+            a.key_type,
+            a.key_base64
+        );
+        assert_eq!(
+            known_hosts_check(&text, "[git.example]:2222", &a),
+            HostCheck::Trusted
+        );
+        assert_eq!(
+            known_hosts_check(&text, "[GIT.example]:2222", &a),
+            HostCheck::Trusted
+        );
+        assert_eq!(
+            known_hosts_check(&text, "git.example", &a),
+            HostCheck::Unknown
+        );
+        assert_eq!(
+            known_hosts_check(&text, "[git.example]:2222", &b),
+            HostCheck::Changed {
+                pinned_fingerprint: a.fingerprint.clone()
+            }
+        );
     }
 
     #[test]

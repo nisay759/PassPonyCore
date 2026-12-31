@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use git2::{
     build::CheckoutBuilder, AnnotatedCommit, ErrorCode, FetchOptions, IndexEntry, Oid, Rebase,
@@ -56,6 +57,51 @@ pub enum GitError {
     SshKeyMissing,
     #[error("the SSH host didn't accept this app's key")]
     SshAuthFailed,
+    /// A [`CredentialProvider`] gave up: every method it has was refused,
+    /// or it had none for this remote. The text is the provider's.
+    #[error("authentication failed: {0}")]
+    AuthFailed(String),
+    /// The user dismissed a credential prompt.
+    #[error("cancelled")]
+    Cancelled,
+    /// The incoming history adds a symbolic link. A pass client follows
+    /// it when reading, so a remote could point an entry at any file the
+    /// user can read; nothing is integrated.
+    #[error("the remote adds a symbolic link at {0}; refusing to sync")]
+    SymlinkRefused(String),
+    /// The caller's check on incoming commits (see [`GitStore::sync_with`])
+    /// refused them; nothing is integrated.
+    #[error("{0}")]
+    Refused(String),
+}
+
+/// What a network operation asks a [`CredentialProvider`] for.
+#[derive(Debug)]
+pub struct CredentialRequest<'a> {
+    /// The remote URL as libgit2 sees it.
+    pub url: &'a str,
+    /// The user name: from the URL, else `git`.
+    pub username: &'a str,
+    /// The credential types the server accepts.
+    pub allowed: git2::CredentialType,
+    /// Zero for the first call of an operation, then one more after each
+    /// rejection, so a provider can move to its next method and give up.
+    pub attempt: u32,
+}
+
+/// A check on incoming commits before they are integrated; see
+/// [`GitStore::sync_with`].
+pub type IncomingCheck<'a> = dyn FnMut(&Repository, &[Oid]) -> Result<(), String> + 'a;
+
+/// Supplies credentials in place of the built-in ones (URL userinfo for
+/// HTTPS, [`SshConfig::private_key`] for SSH): ssh-agent, a key file, a
+/// token from the OS credential store, a prompt. Host keys are still
+/// checked against [`SshConfig::known_hosts`].
+///
+/// Called on the thread running the git operation. Returning `Err` aborts
+/// the operation with that error.
+pub trait CredentialProvider: Send + Sync {
+    fn credentials(&self, req: &CredentialRequest<'_>) -> Result<git2::Cred, GitError>;
 }
 
 /// What SSH remotes need from the app: its private key (unencrypted
@@ -183,6 +229,7 @@ pub struct GitStore {
     repo: Repository,
     root: PathBuf,
     ssh: SshConfig,
+    credentials: Option<Arc<dyn CredentialProvider>>,
 }
 
 impl GitStore {
@@ -216,6 +263,7 @@ impl GitStore {
             repo,
             root,
             ssh: SshConfig::default(),
+            credentials: None,
         };
         s.commit_all(&messages::initial())?;
         let attributes = format!("*.{ext} diff={ext}\n");
@@ -237,12 +285,19 @@ impl GitStore {
             repo,
             root,
             ssh: SshConfig::default(),
+            credentials: None,
         })
     }
 
     /// The key and known hosts used by fetch, sync and push from now on.
     pub fn set_ssh(&mut self, ssh: SshConfig) {
         self.ssh = ssh;
+    }
+
+    /// Where fetch, sync and push get credentials from now on. `None`
+    /// goes back to the built-in ones.
+    pub fn set_credentials(&mut self, provider: Option<Arc<dyn CredentialProvider>>) {
+        self.credentials = provider;
     }
 
     /// Clone a store. `depth` enables shallow clone for huge stores.
@@ -262,17 +317,34 @@ impl GitStore {
         depth: Option<i32>,
         ssh: SshConfig,
     ) -> Result<Self, GitError> {
+        Self::clone_with(url, dest, depth, ssh, None)
+    }
+
+    /// Clone with a [`CredentialProvider`], which the returned store keeps.
+    /// A checkout containing a symbolic link is refused and removed again.
+    pub fn clone_with(
+        url: &str,
+        dest: impl Into<PathBuf>,
+        depth: Option<i32>,
+        ssh: SshConfig,
+        credentials: Option<Arc<dyn CredentialProvider>>,
+    ) -> Result<Self, GitError> {
         let dest = dest.into();
         let mut fo = FetchOptions::new();
         if let Some(d) = depth {
             fo.depth(d);
         }
-        let (callbacks, problem) = transport_callbacks(url, &ssh);
+        let (callbacks, problem) = transport_callbacks(url, &ssh, credentials.clone());
         fo.remote_callbacks(callbacks);
         let repo = git2::build::RepoBuilder::new()
             .fetch_options(fo)
             .clone(url, &dest);
         let repo = transport_result(repo, &problem)?;
+        if let Some(path) = head_symlink(&repo)? {
+            drop(repo);
+            let _ = fs::remove_dir_all(&dest);
+            return Err(GitError::SymlinkRefused(path));
+        }
         // An empty remote leaves HEAD on libgit2's default `master`, while
         // init() and the bare repos git hosts create use `main`; the first
         // push would then create a branch nobody's HEAD points at.
@@ -292,6 +364,7 @@ impl GitStore {
             repo,
             root: dest,
             ssh,
+            credentials,
         })
     }
 
@@ -413,7 +486,11 @@ impl GitStore {
             .map_err(|_| GitError::NoRemote)?;
         let branch = self.head_branch()?;
         let mut fo = FetchOptions::new();
-        let (callbacks, problem) = transport_callbacks(url.as_deref().unwrap_or(""), &self.ssh);
+        let (callbacks, problem) = transport_callbacks(
+            url.as_deref().unwrap_or(""),
+            &self.ssh,
+            self.credentials.clone(),
+        );
         fo.remote_callbacks(callbacks);
         let fetched = remote.fetch(&[branch.as_str()], Some(&mut fo), None);
         transport_result(fetched, &problem)?;
@@ -425,6 +502,19 @@ impl GitStore {
     pub fn sync(
         &self,
         resolver: &mut dyn FnMut(&str) -> ConflictChoice,
+    ) -> Result<SyncOutcome, GitError> {
+        self.sync_with(resolver, &mut |_, _| Ok(()))
+    }
+
+    /// [`sync`](Self::sync), with `check` shown the incoming commits
+    /// (newest first) after the fetch and before anything is integrated,
+    /// e.g. to require signatures. Its `Err` text becomes
+    /// [`GitError::Refused`]. Incoming trees holding a symbolic link are
+    /// always refused ([`GitError::SymlinkRefused`]).
+    pub fn sync_with(
+        &self,
+        resolver: &mut dyn FnMut(&str) -> ConflictChoice,
+        check: &mut IncomingCheck<'_>,
     ) -> Result<SyncOutcome, GitError> {
         let pre = self.status()?;
         if pre.dirty {
@@ -443,6 +533,11 @@ impl GitStore {
         if behind == 0 {
             return Ok(SyncOutcome::UpToDate); // ahead only; push pending
         }
+        let incoming = self.incoming(local_oid, remote_oid)?;
+        check(&self.repo, &incoming).map_err(GitError::Refused)?;
+        if let Some(path) = tree_symlink(&self.repo.find_commit(remote_oid)?.tree()?)? {
+            return Err(GitError::SymlinkRefused(path));
+        }
         if ahead == 0 {
             // Fast-forward.
             let remote_commit = self.repo.find_commit(remote_oid)?;
@@ -458,6 +553,14 @@ impl GitStore {
         }
         // Diverged: rebase local commits onto the remote head.
         self.rebase_onto(remote_oid, resolver)
+    }
+
+    /// Commits reachable from `remote` but not from `local`, newest first.
+    fn incoming(&self, local: Oid, remote: Oid) -> Result<Vec<Oid>, GitError> {
+        let mut walk = self.repo.revwalk()?;
+        walk.push(remote)?;
+        walk.hide(local)?;
+        Ok(walk.collect::<Result<Vec<_>, _>>()?)
     }
 
     fn rebase_onto(
@@ -568,7 +671,11 @@ impl GitStore {
         let branch = self.head_branch()?;
         let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
         let mut po = git2::PushOptions::new();
-        let (callbacks, problem) = transport_callbacks(url.as_deref().unwrap_or(""), &self.ssh);
+        let (callbacks, problem) = transport_callbacks(
+            url.as_deref().unwrap_or(""),
+            &self.ssh,
+            self.credentials.clone(),
+        );
         po.remote_callbacks(callbacks);
         let pushed = remote.push(&[refspec.as_str()], Some(&mut po));
         if let Some(p) = problem.borrow_mut().take() {
@@ -661,6 +768,7 @@ type TransportProblem = Rc<RefCell<Option<GitError>>>;
 fn transport_callbacks(
     url: &str,
     ssh: &SshConfig,
+    provider: Option<Arc<dyn CredentialProvider>>,
 ) -> (git2::RemoteCallbacks<'static>, TransportProblem) {
     let problem: TransportProblem = Rc::new(RefCell::new(None));
     let creds = parse_userinfo(url);
@@ -670,7 +778,29 @@ fn transport_callbacks(
     let mut key_offered = false;
     let mut cbs = git2::RemoteCallbacks::new();
     let cred_problem = problem.clone();
-    cbs.credentials(move |_url, username_from_url, allowed| {
+    let mut attempt = 0u32;
+    cbs.credentials(move |cb_url, username_from_url, allowed| {
+        if let Some(provider) = &provider {
+            let user = username_from_url
+                .map(str::to_owned)
+                .or_else(|| url_user.clone())
+                .unwrap_or_else(|| "git".to_owned());
+            if allowed == git2::CredentialType::USERNAME {
+                return git2::Cred::username(&user);
+            }
+            let req = CredentialRequest {
+                url: cb_url,
+                username: &user,
+                allowed,
+                attempt,
+            };
+            attempt += 1;
+            return provider.credentials(&req).map_err(|e| {
+                let msg = e.to_string();
+                *cred_problem.borrow_mut() = Some(e);
+                git2::Error::from_str(&msg)
+            });
+        }
         if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
             if let Some((user, pass)) = &creds {
                 return git2::Cred::userpass_plaintext(user, pass);
@@ -748,6 +878,28 @@ fn transport_result<T>(
         Ok(v) => Ok(v),
         Err(e) => Err(problem.borrow_mut().take().unwrap_or(GitError::Git(e))),
     }
+}
+
+/// The first symbolic link in the checked-out HEAD tree, if any.
+fn head_symlink(repo: &Repository) -> Result<Option<String>, GitError> {
+    match repo.head() {
+        Ok(head) => tree_symlink(&head.peel_to_tree()?),
+        Err(_) => Ok(None), // empty repository
+    }
+}
+
+/// The first symbolic link (mode 120000) anywhere in `tree`.
+fn tree_symlink(tree: &git2::Tree<'_>) -> Result<Option<String>, GitError> {
+    let mut found = None;
+    tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
+        if entry.filemode() == 0o120000 {
+            found = Some(format!("{dir}{}", entry.name().unwrap_or("?")));
+            return git2::TreeWalkResult::Abort;
+        }
+        git2::TreeWalkResult::Ok
+    })
+    .or_else(|e| if found.is_some() { Ok(()) } else { Err(e) })?;
+    Ok(found)
 }
 
 /// Which transport a remote URL uses; for Diagnostics and the URL fields.
